@@ -1,0 +1,131 @@
+---
+description: OSV kernel project overview, build/test commands, and architecture
+alwaysApply: true
+---
+
+# OSV — Teaching Operating System (x86_64)
+
+OSV is a small Unix-like kernel for x86_64, built from scratch as a university OS-course project
+(bootloader → kernel → user programs, xv6/JOS/Pintos-derived teaching-kernel style). It only runs
+under QEMU, not on real hardware or in a plain container. Root `README.md` currently holds the
+student's design docs for the fork/wait/exit and pipe assignments — treat it as design notes, not a
+project overview or setup guide.
+
+## Build environment
+
+Building needs Linux tools not natively available on Windows: `gcc`, `binutils` (`ld`, `objdump`,
+`objcopy`), `qemu-system-x86_64`, `python3`. On Windows use the repo's `Dockerfile` or WSL — plain
+PowerShell/cmd cannot build or run this project.
+
+```
+docker build -t osv .
+docker run --rm -it osv          # runs `make` by default
+```
+
+Inside Linux/WSL/the container, `make` alone works directly.
+
+## Common commands
+
+- `make` / `make osv` — build bootloader, kernel ELF, and disk images (`build/osv.img`, `build/fs.img`).
+  `make tools` builds just `build/tools/mkfs`.
+- `make qemu` — build and boot OSV in QEMU (`-nographic`, serial console in the terminal).
+- `make qemu-low-mem` — boot with 4MB RAM instead of 512MB (low-memory / COW paging edge cases).
+- `make qemu-graphic` — boot with a QEMU graphical window instead of `-nographic`.
+- `make qemu-gdb` — boot paused (`-S`) with a GDB stub; run `make gdb` in another terminal to attach.
+- `make clean` — remove `build/`, `.gdbinit`, generated vectors/entry_ap files.
+- `CPUS=N make qemu` — boot with N virtual CPUs (default 2); exercises SMP/scheduler paths.
+
+`CFLAGS` includes `-Wall -Werror`, so any compiler warning fails the build — there is no separate lint
+step.
+
+### Running a single test
+
+User-space tests live under `user/lab1`..`user/lab5` (one `.c` file per test, e.g.
+`user/lab2/fork-tree.c`), built into `build/user/<lab>/<name>` and baked into `fs.img`. To run one
+manually: `make qemu`, wait for the `$` prompt inside the emulated OS, type the binary name (no lab
+prefix), e.g. `fork-tree`.
+
+To run a whole lab's suite non-interactively: `python3 test.py <lab_number>` (e.g. `python3 test.py
+3`). It drives QEMU headlessly (`make qemu-test`) over a named pipe and greps serial output for
+`passed <test>` vs `ERROR`/`Assertion failed`/`PANIC`. Per-test weights live in the `test_weights` dict
+in `test.py`. `--autograder` is Gradescope-specific plumbing — irrelevant locally.
+
+## Architecture
+
+### Machine-dependent vs. portable split
+
+- `arch/x86_64/` — x86_64-specific: bootloader (`boot/`), GDT/IDT/paging setup, trap/interrupt entry
+  stubs (`kernel/trapasm.S`, generated `vectors.S`), context switch (`kernel/swtch.S`), APIC/PIC
+  drivers, and the machine-dependent half of subsystems that also have a portable half in top-level
+  `kernel/` — e.g. `arch/x86_64/kernel/thread.c` (context-switch glue) vs `kernel/thread.c` (portable
+  scheduler-facing API); same split for `trap.c` and `mm/vm.c`. When touching thread/VM/trap behavior,
+  check both halves: the portable file defines policy, the arch file the mechanism.
+- `kernel/` — portable kernel: process/thread management (`proc.c`, `thread.c`, `sched.c`), syscall
+  dispatch (`syscall.c`), VM policy (`mm/vm.c`, `mm/pmem.c`, `mm/pgcache.c`, `mm/kmalloc.c`, `mm/rmap.c`
+  for reverse mapping / COW), VFS + filesystem (`fs/fs.c`, `fs/filems.c`, `fs/sfs/sfs.c`, `fs/jbd.c`
+  journaling), pipes (`pipe.c`, `bbq.c` bounded queue), block device layer (`bdev.c`, `bdevms.c`,
+  `drivers/ide.c`), console/keyboard drivers, generic data structures (`list.c`, `radix_tree.c`).
+- `include/kernel/`, `include/lib/` — kernel-internal vs. shared (kernel+userspace) headers.
+  `include/lib/syscall-num.h` defines syscall numbers; `include/lib/usyscall.h` is the userspace
+  syscall stub API.
+- `lib/` — kernel-side minimal libc (`string.c`, `stdio.c`, `malloc.c`, `bits.c`), shared by kernel and
+  user builds.
+- `user/` — userspace programs (`init.c`, `sh.c`, `cat.c`, `echo.c`, `ls.c`) plus graded lab tests in
+  `user/lab1`–`lab5`. Every `user/*.c` links standalone against `lib/` + the arch's user-mode syscall
+  trampoline into its own flat binary.
+- `tools/mkfs.c` — host-built tool that packs compiled user binaries plus fixture files into
+  `build/fs.img`, the disk image mounted as root filesystem at boot.
+- `test/assignment*.md`, `test/designdoc*.md` — course assignment specs and design docs; useful for
+  *intended* behavior of `proc.c`/`pipe.c`/VM-COW, but not authoritative for current code state.
+
+### Boot and init flow
+
+`arch/x86_64/boot/bootasm.S` + `bootmain.c` (real-mode → protected/long mode, loads kernel from disk)
+→ `arch/x86_64/kernel/kstart.S`/`entry.S` → `kernel/main.c:main()`. `main()` brings up VM, arch init,
+threading, synchronization, the process subsystem, trap handling, and console, then calls
+`sched_start()` and spawns a kernel thread running `kernel_init()`. `kernel_init()` initializes the
+block device and filesystem, starts other CPUs (`mp_start_ap()` → APs enter at `main_ap()`), and
+`proc_spawn`s `user/init.c` as PID 1 (`init_proc`), landing at the `sh` prompt.
+
+### Process / thread / scheduling model
+
+`struct proc` (`include/kernel/proc.h`) owns an address space (`struct addrspace`), a fixed-size file
+descriptor array, and currently exactly one `struct thread` (multi-threaded processes aren't
+implemented). Process trees live directly on the struct (`parent`, `children` list); exit status is
+stored on the (possibly zombie) `struct proc` itself and read by the parent in
+`proc_wait`/`sys_wait`. `struct thread` (`include/kernel/thread.h`) is the schedulable unit: saved
+context (`sched_ctx`), current `trapframe`, back-pointer to its `proc`. Scheduling (`kernel/sched.c`)
+and context switching (`arch/x86_64/kernel/swtch.S` + `kernel/thread.c`) are decoupled from process
+concerns — `kernel/proc.c` is a client of the thread/scheduler API.
+
+### Syscalls
+
+`kernel/syscall.c` holds a single dispatch table (`static sysret_t (*syscalls[])(void *)`) indexed by
+numbers in `include/lib/syscall-num.h`. Each `sys_*` handler pulls arguments via the arch-provided
+`fetch_arg()` and must validate user-supplied pointers/strings through `validate_ptr`/`validate_str`
+(which walk the calling process's `struct addrspace` memregions) before touching them — this is the
+kernel/user trust boundary. Adding a syscall: number in `syscall-num.h`, userspace stub in
+`lib`/`include/lib/usyscall.h`, handler + dispatch table entry in `kernel/syscall.c`.
+
+### Virtual memory
+
+An address space (`struct addrspace`, `include/kernel/vm.h`) is a list of `struct memregion`s, each
+with a permission (`memperm_t`), optionally backed by a `struct memstore` (file-backed vs. anonymous)
+at some offset, and a `shared` flag (COW vs. true sharing across fork). `as_copy_as` (called by
+`proc_fork`) duplicates a parent's address space into a child; page-level copy/COW behavior lives in
+`kernel/mm/rmap.c` (reverse mapping — tracks which page table entries reference a shared physical page)
+and `kernel/pgfault.c`/`arch/x86_64/kernel/pgfault.c` (page fault handler resolving COW faults and
+demand-paged/file-backed pages via `memstore`/`pgcache`). `vpmap` (`include/kernel/vpmap.h`, per-arch
+impl in `arch/x86_64/kernel/mm/vpmap.c`) is the abstract virtual→physical page table interface each
+`addrspace` holds one of.
+
+### Filesystem
+
+`kernel/fs/fs.c` is a small VFS layer: `struct fs_type` (mountable filesystem drivers supplying
+`get_sb`/`free_sb`/`write_sb`), `struct super_block` and `struct inode` with cached lookups via a radix
+tree (`s_icache`), and generic `fs_open_file`/`fs_read_file`/`fs_link`/etc. on top of per-filesystem
+`inode_operations`/`file_operations` vtables. The one concrete filesystem is `sfs` (simple fs,
+`kernel/fs/sfs/sfs.c`) with journaling in `kernel/fs/jbd.c`. `struct file` has a generic `void *info`
+field so non-inode-backed files — pipes (`kernel/pipe.c`, backed by `bbq.c`) and console stdin/stdout
+(`kernel/console.c`) — can plug in their own `file_operations` (see `stdin_ops` in `console.c`) without
+a real inode.

@@ -1,0 +1,13 @@
+*.swp
+.gdbinit
+build/
+entry_ap
+*vectors.S
+*output
+osv-test.*
+
+# JetBrains IDEs
+.idea/
+compile_commands.json
+compiler-file14833249966682718647.d
+compiler-file2272450348885029440.d
